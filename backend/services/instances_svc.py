@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.page_width_svc import change_page_width, is_replay_active, width_view
 from services.policy import validate_status
 
 TABLE = "db_instance"
@@ -52,6 +53,12 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         except (TypeError, ValueError) as exc:
             raise ValueError(key + "必须是数字") from exc
     validate_status(TABLE, str(data.get("status") or ""))
+    # 同业务键已有在册实例且重放未结束时，借新建写口塞新页宽同样拒收，
+    # 库实例册这一面不得绕开页宽禁令。
+    inst_code = str(data.get("inst_code") or "").strip()
+    if inst_code and is_replay_active(inst_code):
+        from services.page_width_svc import ReplayActiveError
+        raise ReplayActiveError(inst_code)
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
@@ -70,6 +77,16 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     if not item:
         raise ValueError("写入后读取失败")
     return item
+
+
+def page_width_drawer(inst_code: str) -> dict[str, Any]:
+    """库实例册页宽抽屉：业务键的现行页态认这里。"""
+    return width_view(inst_code)
+
+
+def update_page_width(inst_code: str, new_page_bytes: Any, actor: str) -> dict[str, Any]:
+    """页宽抽屉的正式写口，重放中由 page_width_svc 统一拒收。"""
+    return change_page_width(inst_code, new_page_bytes, actor)
 
 
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:

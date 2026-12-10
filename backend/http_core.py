@@ -21,6 +21,10 @@ def boot() -> None:
     ensure_users()
     ensure_db()
     seed_data()
+    # 页宽封锁台账与 crash_replay 影子页宽列：旧库在启动时迁移补齐，
+    # 保证只读请求（如 /api/page-width/view）不会因缺列报 500。
+    from services.page_width_svc import ensure_ledger
+    ensure_ledger()
 
 
 def json_bytes(data, status: int = 200):
@@ -127,6 +131,48 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(policy_bundle()) + (None, None, None)
 
+    # 页宽封锁：库实例册、崩溃重放、WAL段装载三面共用同一抽屉口径与写口。
+    if method == "GET" and path == "/api/page-width/view":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services.page_width_svc import width_view
+        return json_bytes(width_view(str(req.query.get("inst_code") or ""))) + (None, None, None)
+    if method == "GET" and path == "/api/page-width/ledger":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services.page_width_svc import ledger_items
+        return json_bytes({"items": ledger_items()}) + (None, None, None)
+    if method == "GET" and path == "/api/segments/loading-detail":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services.segments_svc import loading_detail
+        return json_bytes(loading_detail(str(req.query.get("seg_no") or ""))) + (None, None, None)
+    if method == "POST" and path == "/api/page-width/change":
+        try:
+            user = require_write(req)
+        except PermissionError as exc:
+            return json_bytes({"error": str(exc)}, 403) + (None, None, None)
+        from services.page_width_svc import ReplayActiveError
+        from services.instances_svc import update_page_width
+        try:
+            item = update_page_width(
+                str((body or {}).get("inst_code") or ""),
+                (body or {}).get("page_bytes"),
+                user["username"],
+            )
+        except ReplayActiveError as exc:
+            # 重放未结束改页宽：三面统一 409 冲突，影子页宽保持现行口径。
+            return json_bytes({"error": str(exc), "code": "replay_active", "inst_code": exc.inst_code, "replay_no": exc.replay_no}, 409) + (None, None, None)
+        except ValueError as exc:
+            return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+
     gate = import_module("services." + GATE_MOD)
     if method == "GET" and path.startswith("/api/gate/snapshot"):
         try:
@@ -213,6 +259,12 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 item = svc.create_item(body or {}, user["username"])
             except ValueError as exc:
                 return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+            except RuntimeError as exc:
+                # ReplayActiveError：重放中改页宽，三面统一 409。
+                from services.page_width_svc import ReplayActiveError
+                if isinstance(exc, ReplayActiveError):
+                    return json_bytes({"error": str(exc), "code": "replay_active", "inst_code": exc.inst_code, "replay_no": exc.replay_no}, 409) + (None, None, None)
+                raise
             return json_bytes({"item": item}) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -229,5 +281,10 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), user["username"])
             except ValueError as exc:
                 return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+            except RuntimeError as exc:
+                from services.page_width_svc import ReplayActiveError
+                if isinstance(exc, ReplayActiveError):
+                    return json_bytes({"error": str(exc), "code": "replay_active", "inst_code": exc.inst_code, "replay_no": exc.replay_no}, 409) + (None, None, None)
+                raise
             return json_bytes({"item": item}) + (None, None, None)
     return 404, b"not found", "text/plain", None, None, None

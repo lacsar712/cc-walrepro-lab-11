@@ -5,6 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.page_width_svc import (
+    ensure_ledger,
+    guard_segment_payload,
+    segment_readiness,
+    width_view,
+    width_views_batch,
+)
 from services.policy import validate_status
 
 TABLE = "wal_segment"
@@ -13,14 +20,26 @@ FIELDS = ['seg_no', 'inst_code', 'start_lsn', 'byte_len', 'fixture_path']
 NUMERIC = ['start_lsn', 'byte_len']
 
 
+def _annotate(item: dict[str, Any], views: dict | None = None) -> dict[str, Any]:
+    view = (views or {}).get(str(item.get("inst_code") or ""))
+    if view is None:
+        view = width_view(str(item.get("inst_code") or ""))
+    item["page_width_view"] = view
+    item["readiness_guard"] = segment_readiness(item, view)
+    return item
+
+
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
+    ensure_ledger()
     with connect() as conn:
         rows = conn.execute("SELECT * FROM " + TABLE + " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    # 批量预取所有业务键的页宽口径，一次连接代替逐行 N+1 查询。
+    views = width_views_batch([row["inst_code"] for row in rows])
     out = []
     for row in rows:
         item = dict(row)
         item["brief"] = brief_line(item)
-        out.append(item)
+        out.append(_annotate(item, views))
     return out
 
 
@@ -31,7 +50,7 @@ def get_item(item_id: int) -> dict[str, Any] | None:
         return None
     item = dict(row)
     item["brief"] = brief_line(item)
-    return item
+    return _annotate(item)
 
 
 def brief_line(row: dict[str, Any]) -> str:
@@ -43,6 +62,9 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
     data.setdefault("status", "草稿")
     data.setdefault("note", "")
+    # WAL 段装载这一面同挂页宽禁令：重放中装载详情夹带新页宽直接拒收，
+    # 不允许把中途改宽收下后再误标成可继续齐套。
+    guard_segment_payload(data, actor)
     for key in FIELDS:
         if data.get(key) in (None, ""):
             raise ValueError(key + "不能为空")
@@ -103,6 +125,28 @@ def summarize() -> dict[str, Any]:
         "total": len(rows),
         "by_status": by_status,
         "briefs": [row.get("brief") for row in rows[:5]],
+    }
+
+
+def page_width_drawer(inst_code: str) -> dict[str, Any]:
+    """WAL 段装载页的页宽抽屉：拒收重放中的新页宽，口径与另两面一致。"""
+    return width_view(inst_code)
+
+
+def loading_detail(seg_no: str) -> dict[str, Any]:
+    """单段装载详情：齐套判定走封锁口径，重放中不虚报可继续。"""
+    key = (seg_no or "").strip()
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM " + TABLE + " WHERE seg_no=? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
+    if not row:
+        return {"found": False, "seg_no": key, "readiness_guard": {"ok": False, "locked": False, "detail": "段号不存在"}}
+    item = _annotate(dict(row))
+    return {
+        "found": True,
+        "seg_no": key,
+        "item": item,
+        "readiness_guard": item["readiness_guard"],
+        "page_width_view": item["page_width_view"],
     }
 
 

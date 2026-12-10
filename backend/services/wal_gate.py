@@ -39,6 +39,7 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         "verifies": "复原校验",
         "promotes": "升正放行",
     }
+    from services.page_width_svc import width_views_batch, segment_readiness
     checks = []
     for key, rows in pages.items():
         ok = bool(rows)
@@ -46,12 +47,42 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         if ref:
             detail = detail + " · 引用=" + ref
         checks.append({"title": titles[key], "ok": ok, "detail": detail})
+    # 页宽封锁齐套：重放中的实例，库实例册/崩溃重放/段装载三面都不得放行新页宽。
+    inst_codes = [str(row.get("inst_code") or "") for row in pages.get("instances", [])]
+    views = width_views_batch(inst_codes)
+    freeze_checks = []
+    locked_keys: set[str] = set()
+    for inst_code in dict.fromkeys(inst_codes):
+        view = views.get(inst_code) or {}
+        if view.get("locked"):
+            locked_keys.add(inst_code)
+            freeze_checks.append({
+                "title": "页宽封锁·" + inst_code,
+                "ok": False,
+                "locked": True,
+                "detail": "崩溃重放 " + str((view.get("active_replays") or ["?"])[0]) + " 运行中锁未落，三面禁止改页宽",
+            })
+        else:
+            freeze_checks.append({
+                "title": "页宽封锁·" + inst_code,
+                "ok": True,
+                "locked": False,
+                "detail": "无运行中重放，页宽抽屉可写",
+            })
+    # 段装载详情齐套判定：重放中的段不得虚报可继续（复用批量口径，零额外连接）。
+    segment_guards = []
+    for row in pages.get("segments", []):
+        seg = dict(row)
+        guard = segment_readiness(seg, views.get(str(seg.get("inst_code") or "")))
+        segment_guards.append({"seg_no": row.get("seg_no"), **guard})
     from services.rules import rules_bundle
     return {
         "ref": ref,
         "pages": pages,
         "rules": rules_bundle(),
         "readiness": {"summary_zh": "预写重放链齐套概览", "checks": checks},
+        "page_width_freeze": {"checks": freeze_checks, "locked_instances": sorted(locked_keys)},
+        "segment_guards": segment_guards,
     }
 
 
@@ -82,6 +113,32 @@ def triage() -> dict[str, Any]:
     from services.rules import all_rule_entries
     for entry in all_rule_entries():
         items.append({"kind": "规则提示", "ref": entry["slug"], "text": entry["hint"]})
+    # 页宽禁令进阻断队列：重放中任何一面改页宽都算阻断，不靠前端自觉。
+    from services.page_width_svc import width_views_batch, segment_readiness
+    seen: set[str] = set()
+    with connect() as conn:
+        inst_rows = conn.execute("SELECT DISTINCT inst_code FROM db_instance").fetchall()
+        seg_rows = conn.execute("SELECT seg_no, inst_code, status FROM wal_segment").fetchall()
+    codes = [str(row["inst_code"] or "") for row in inst_rows]
+    views = width_views_batch(codes)
+    for inst_code in dict.fromkeys(codes):
+        view = views.get(inst_code) or {}
+        if view.get("locked") and inst_code not in seen:
+            seen.add(inst_code)
+            items.append({
+                "kind": "页宽封锁",
+                "ref": inst_code,
+                "text": "崩溃重放 " + str((view.get("active_replays") or ["?"])[0]) + " 运行中，库实例册/崩溃重放/WAL段装载三面禁止改页宽",
+            })
+    for row in seg_rows:
+        seg = dict(row)
+        guard = segment_readiness(seg, views.get(str(seg.get("inst_code") or "")))
+        if guard.get("locked"):
+            items.append({
+                "kind": "装载冻结",
+                "ref": str(row["seg_no"]),
+                "text": guard["detail"],
+            })
     return {"count": len(items), "items": items}
 
 

@@ -66,7 +66,9 @@ CREATE TABLE IF NOT EXISTS crash_replay(
   note TEXT,
   actor TEXT,
   created_at TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  inst_code TEXT,
+  page_bytes_frozen REAL
 );
 CREATE TABLE IF NOT EXISTS replay_verify(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,6 +106,16 @@ CREATE TABLE IF NOT EXISTS audit_log(
   row_id INTEGER,
   action TEXT,
   detail TEXT,
+  actor TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS page_width_change(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  inst_code TEXT NOT NULL,
+  old_page_bytes REAL,
+  new_page_bytes REAL NOT NULL,
+  outcome TEXT NOT NULL,
+  reason TEXT,
   actor TEXT,
   created_at TEXT
 );

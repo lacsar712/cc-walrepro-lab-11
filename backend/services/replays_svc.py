@@ -5,6 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.page_width_svc import (
+    REPLAY_ACTIVE,
+    ensure_ledger,
+    freeze_on_replay_start,
+    width_view,
+    width_views_batch,
+)
 from services.policy import validate_status
 
 TABLE = "crash_replay"
@@ -14,24 +21,54 @@ NUMERIC = ['applied', 'skipped']
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
+    ensure_ledger()
     with connect() as conn:
         rows = conn.execute("SELECT * FROM " + TABLE + " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        items = [dict(row) for row in rows]
+        # 旧数据缺 inst_code 时沿 ckpt_no → 段链回溯，列表内一次连接补齐。
+        for item in items:
+            if not item.get("inst_code"):
+                from services.page_width_svc import _replay_chain_inst
+                item["inst_code"] = _replay_chain_inst(conn, str(item.get("replay_no") or ""))
+    # 批量预取页宽口径，避免逐行 N+1。
+    views = width_views_batch([item.get("inst_code") for item in items])
     out = []
-    for row in rows:
-        item = dict(row)
+    for item in items:
         item["brief"] = brief_line(item)
-        out.append(item)
+        out.append(_annotate_lock(item, views))
     return out
+
+
+def _annotate_lock(item: dict[str, Any], views: dict | None = None) -> dict[str, Any]:
+    """崩溃重放进度标注运行中锁与冻结影子页宽。"""
+    item["replay_running_lock"] = str(item.get("status")) in REPLAY_ACTIVE
+    inst_code = item.get("inst_code")
+    view = (views or {}).get(str(inst_code or "")) if inst_code else None
+    if view is None and inst_code:
+        view = width_view(str(inst_code))
+    if inst_code and view:
+        item["page_width_view"] = view
+        item["page_bytes_frozen"] = view.get("frozen_page_bytes")
+        item["page_bytes_current"] = view.get("page_bytes")
+        # 重放中徽与已改页宽徽互斥：重放未结束只挂重放中。
+        item["badges"] = view.get("badges") or []
+    else:
+        item["page_width_view"] = None
+        item["badges"] = ["重放中"] if item["replay_running_lock"] else []
+    return item
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM " + TABLE + " WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        return None
-    item = dict(row)
+        if not row:
+            return None
+        item = dict(row)
+        if not item.get("inst_code"):
+            from services.page_width_svc import _replay_chain_inst
+            item["inst_code"] = _replay_chain_inst(conn, str(item.get("replay_no") or ""))
     item["brief"] = brief_line(item)
-    return item
+    return _annotate_lock(item)
 
 
 def brief_line(row: dict[str, Any]) -> str:
@@ -52,20 +89,29 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         except (TypeError, ValueError) as exc:
             raise ValueError(key + "必须是数字") from exc
     validate_status(TABLE, str(data.get("status") or ""))
+    ensure_ledger()
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
+    inst_code = str(data.pop("inst_code", "") or "").strip()
     cols = FIELDS + ["status", "note", "actor", "created_at", "updated_at"]
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
+    extra_cols = ""
+    extra_values: list[Any] = []
+    if inst_code:
+        extra_cols = ", inst_code"
+        extra_values = [inst_code]
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO " + TABLE + " (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
+            "INSERT INTO " + TABLE + " (" + ", ".join(cols) + extra_cols + ") VALUES (" + placeholders + (", ?" if inst_code else "") + ")",
+            values + extra_values,
         )
         conn.commit()
         item_id = int(cur.lastrowid)
     audit(TABLE, item_id, "create", TITLE + "写入", actor)
+    if str(data.get("status")) in REPLAY_ACTIVE:
+        freeze_on_replay_start(item_id)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -79,6 +125,7 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    ensure_ledger()
     with connect() as conn:
         conn.execute(
             "UPDATE " + TABLE + " SET status=?, updated_at=? WHERE id=?",
@@ -86,6 +133,9 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
         )
         conn.commit()
     audit(TABLE, item_id, "status", str(old.get("status")) + " -> " + status, actor)
+    # 进入重放中即冻结该业务键页宽：重放中的影子页宽不得当现行。
+    if status in REPLAY_ACTIVE:
+        freeze_on_replay_start(item_id)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
@@ -104,6 +154,11 @@ def summarize() -> dict[str, Any]:
         "by_status": by_status,
         "briefs": [row.get("brief") for row in rows[:5]],
     }
+
+
+def page_width_drawer(inst_code: str) -> dict[str, Any]:
+    """崩溃重放页的页宽抽屉：与库实例册、段装载同一份口径。"""
+    return width_view(inst_code)
 
 
 def page_bundle() -> dict[str, Any]:
